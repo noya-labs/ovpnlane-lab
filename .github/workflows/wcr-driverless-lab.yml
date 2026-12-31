@@ -71,6 +71,41 @@ jobs:
           "CMAKE_TOOLCHAIN_FILE=$env:CMAKE_TOOLCHAIN_FILE" >> $env:GITHUB_ENV
           rustc --version
           cargo --version
+      - name: Add bounded diagnostics to the upstream tunnel lifecycle
+        run: |
+          @'
+          from pathlib import Path
+          def edit(path, before, after):
+              p = Path(path)
+              text = p.read_text(encoding="utf-8")
+              assert text.count(before) == 1, f"Unexpected source in {path}"
+              p.write_text(text.replace(before, after), encoding="utf-8")
+          edit("src/netstack.rs",
+               "if engine.as_ref().is_some_and(|(current, _)| *current == generation) { engine = None; }",
+               "if engine.as_ref().is_some_and(|(current, _)| *current == generation) { tracing::debug!(generation, \"LAB_TUN_OFFLINE_COMMAND\"); engine = None; }")
+          edit("src/netstack.rs",
+               "if engine.as_ref().is_some_and(|(_, e)| e.device.failed) {\n            engine = None;",
+               "if engine.as_ref().is_some_and(|(_, e)| e.device.failed) {\n            tracing::warn!(\"LAB_TUN_STACK_DROPPED_SEND_FAILED\");\n            engine = None;")
+          edit("src/netstack.rs",
+               "if self.sink.send(&packet).is_err() {\n            *self.failed = true;",
+               "if let Err(error) = self.sink.send(&packet) {\n            if !*self.failed { tracing::warn!(kind = ?error.kind(), \"LAB_TUN_PACKET_SEND_FAILED\"); }\n            *self.failed = true;")
+          edit("src/vpn.rs",
+               "fn stop(&self) {\n        let mut state = self.state.lock().unwrap();",
+               "fn stop(&self) {\n        let mut state = self.state.lock().unwrap();\n        tracing::debug!(generation = state.generation, \"LAB_CORE_TUN_STOP\");")
+          edit("src/vpn.rs",
+               "self.0.receive(packet).map_err(io::Error::other)",
+               "self.0.receive(packet).map_err(|error| {\n            tracing::debug!(session_closed = matches!(&error, openvpn_connect::Error::SessionClosed), \"LAB_CORE_RECEIVE_REJECTED\");\n            io::Error::other(error)\n        })")
+          edit("src/vpn.rs",
+               "let lower = text.to_ascii_lowercase();",
+               "let lower = text.to_ascii_lowercase();\n        if lower.contains(\"inactivity timeout\") || lower.contains(\"keepalive timeout\") || lower.contains(\"keepalive_timeout\") {\n            tracing::debug!(\"LAB_CORE_TIMEOUT_LOG\");\n        } else if lower.contains(\"transport error\") || lower.contains(\"transport_error\") || lower.contains(\"tcp recv error\") || lower.contains(\"tcp send error\") || lower.contains(\"connection reset\") {\n            tracing::debug!(\"LAB_CORE_TRANSPORT_ERROR_LOG\");\n        }")
+          '@ | python -
+          if ($LASTEXITCODE) { throw 'Diagnostic patch failed' }
+          cargo fmt --all
+          if ($LASTEXITCODE) { throw 'Diagnostic formatting failed' }
+          $changed = @(git diff --name-only | Sort-Object)
+          if (($changed -join ',') -ne 'Cargo.lock,Cargo.toml,src/netstack.rs,src/vpn.rs') { throw 'Unexpected diagnostic changed files' }
+          git diff --stat
+          git diff -- src/netstack.rs src/vpn.rs
       - name: Run upstream checks and build
         run: |
           cargo fmt --all -- --check
@@ -92,6 +127,7 @@ jobs:
           New-Item -ItemType Directory -Path lab-evidence | Out-Null
           git rev-parse HEAD | Set-Content lab-evidence/source-sha.txt
           git diff -- Cargo.toml Cargo.lock | Set-Content lab-evidence/dependency.patch
+          git diff -- src/netstack.rs src/vpn.rs | Set-Content lab-evidence/diagnostic.patch
           Copy-Item Cargo.lock lab-evidence/Cargo.lock
           rustc --version | Set-Content lab-evidence/toolchain.txt
           cargo --version | Add-Content lab-evidence/toolchain.txt
@@ -99,7 +135,7 @@ jobs:
           'BUILD/UNIT/CLI CHECKS ONLY. Real VPN Gate SOCKS and HLS transport NOT yet verified.' | Set-Content lab-evidence/limitations.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ovpnlane-0.0.5-connect-0.1.2-WINDOWS-LAB-NOT-A-RELEASE
+          name: ovpnlane-0.0.5-connect-0.1.2-DIAGNOSTIC-LAB-NOT-A-RELEASE
           path: |
             upstream/dist/ovpnlane-*.zip*
             upstream/lab-evidence/

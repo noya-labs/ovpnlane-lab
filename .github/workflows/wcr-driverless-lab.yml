@@ -1,0 +1,107 @@
+name: Driverless OpenVPN dependency lab
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-lab:
+    # Only an isolated public lab, never WCR or a private billed runner.
+    if: github.event.repository.visibility == 'public' && github.event.repository.name == 'ovpnlane-lab'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: upstream
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: debba/ovpnlane
+          ref: f6c4dd52fe84d3178c9d9c4075142a304ff32c1f
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify pinned source and change only the dependency
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD).Trim() -ne 'f6c4dd52fe84d3178c9d9c4075142a304ff32c1f') { throw 'Wrong source' }
+          if (git status --porcelain) { throw 'Dirty source' }
+          $file = (Resolve-Path Cargo.toml).Path
+          $old = 'openvpn-connect = { version = "=0.1.1", default-features = false, features = ["vendor", "external-tun"] }'
+          $new = $old.Replace('=0.1.1', '=0.1.2')
+          $content = [IO.File]::ReadAllText($file)
+          if ([regex]::Matches($content, [regex]::Escape($old)).Count -ne 1) { throw 'Unexpected dependency declaration' }
+          Copy-Item Cargo.lock "$env:RUNNER_TEMP/baseline-Cargo.lock"
+          [IO.File]::WriteAllText($file, $content.Replace($old,$new))
+          cargo update -p openvpn-connect --precise 0.1.2
+          if ($LASTEXITCODE) { throw 'Dependency update failed' }
+          cargo update -p openvpn-connect-sys --precise 0.1.2
+          if ($LASTEXITCODE) { throw 'Native dependency update failed' }
+          @'
+          import os, pathlib, tomllib
+          def packages(path):
+              data = tomllib.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+              return { (p["name"], p["version"], p.get("source", "")): p for p in data["package"] }
+          old = packages(pathlib.Path(os.environ["RUNNER_TEMP"]) / "baseline-Cargo.lock")
+          new = packages("Cargo.lock")
+          allowed = {"openvpn-connect", "openvpn-connect-sys"}
+          for name in allowed:
+              assert [k[1] for k in old if k[0] == name] == ["0.1.1"], name
+              assert [k[1] for k in new if k[0] == name] == ["0.1.2"], name
+          # Dependency lists may change version-qualified references only within the two updated entries.
+          assert {k:v for k,v in old.items() if k[0] not in allowed} == {k:v for k,v in new.items() if k[0] not in allowed}, "Unexpected lockfile changes: review required"
+          print("PASS: exact two-package dependency update")
+          '@ | python -
+          if ($LASTEXITCODE) { throw 'Lock scope verification failed' }
+          $changed = @(git diff --name-only | Sort-Object)
+          if (($changed -join ',') -ne 'Cargo.lock,Cargo.toml') { throw 'Unexpected changed files' }
+          git diff --stat
+          git diff -- Cargo.toml Cargo.lock
+      - name: Configure upstream Windows build
+        run: |
+          if (!(Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) { throw 'LLVM unavailable' }
+          'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> $env:GITHUB_ENV
+          . .\scripts\windows-env.ps1
+          "CXXFLAGS=$env:CXXFLAGS" >> $env:GITHUB_ENV
+          "CMAKE_TOOLCHAIN_FILE=$env:CMAKE_TOOLCHAIN_FILE" >> $env:GITHUB_ENV
+          rustc --version
+          cargo --version
+      - name: Run upstream checks and build
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE) { throw 'fmt failed' }
+          cargo clippy --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE) { throw 'clippy failed' }
+          cargo test --all-targets --locked
+          if ($LASTEXITCODE) { throw 'tests failed' }
+          cargo build --release --locked
+          if ($LASTEXITCODE) { throw 'build failed' }
+          .\target\release\ovpnlane.exe --version
+          if ($LASTEXITCODE) { throw 'binary failed' }
+          .\target\release\ovpnlane.exe --help
+          if ($LASTEXITCODE) { throw 'smoke failed' }
+      - name: Prepare lab-only artifact and evidence
+        run: |
+          python scripts/package.py --platform windows-x86_64
+          if ($LASTEXITCODE) { throw 'packaging failed' }
+          New-Item -ItemType Directory -Path lab-evidence | Out-Null
+          git rev-parse HEAD | Set-Content lab-evidence/source-sha.txt
+          git diff -- Cargo.toml Cargo.lock | Set-Content lab-evidence/dependency.patch
+          Copy-Item Cargo.lock lab-evidence/Cargo.lock
+          rustc --version | Set-Content lab-evidence/toolchain.txt
+          cargo --version | Add-Content lab-evidence/toolchain.txt
+          Get-FileHash target/release/ovpnlane.exe -Algorithm SHA256 | Format-List | Out-String | Set-Content lab-evidence/binary-sha256.txt
+          'BUILD/UNIT/CLI CHECKS ONLY. Real VPN Gate SOCKS and HLS transport NOT yet verified.' | Set-Content lab-evidence/limitations.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ovpnlane-0.0.5-connect-0.1.2-WINDOWS-LAB-NOT-A-RELEASE
+          path: |
+            upstream/dist/ovpnlane-*.zip*
+            upstream/lab-evidence/
+          if-no-files-found: error
+          retention-days: 1
